@@ -1,232 +1,100 @@
-# app/services/vector_search.py
+"""Per-document hybrid retrieval: dense vectors (cosine) + BM25 keywords.
 
-import os
-from typing import List, Dict, Optional, Union
-import logging
+Each document gets its own in-memory index, so answers can never pull text from a
+different document (the old shared on-disk FAISS index did exactly that).
+For policy documents a few hundred chunks is typical, so exact numpy search is
+both faster and simpler than an ANN library.
+"""
+
+import math
+import re
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import List, Optional
+
 import numpy as np
-import json
 
-logger = logging.getLogger(__name__)
+from app.services.chunker import Chunk
 
-try:
-    from pinecone import Pinecone, ServerlessSpec
-    PINECONE_AVAILABLE = True
-except ImportError:
-    PINECONE_AVAILABLE = False
-    logger.warning("Pinecone not available, using FAISS fallback")
-
-try:
-    import faiss
-    FAISS_AVAILABLE = True
-except ImportError:
-    FAISS_AVAILABLE = False
-    logger.warning("FAISS not available")
+_TOKEN = re.compile(r"[a-z0-9]+(?:[.'][a-z0-9]+)*")
+_STOP = set(
+    "a an and are as at be by can do does for from has have how i if in is it its of on or "
+    "the this that to under what when where which who will with within any there their".split()
+)
 
 
-class PineconeClient:
-    """
-    Wrapper class for Pinecone Vector DB operations: initialization, upsert, and query.
-    """
-
-    def __init__(self, api_key: Optional[str] = None, environment: Optional[str] = None, index_name: str = "policy-index"):
-        """
-        Initialize Pinecone client and index.
-
-        Args:
-            api_key (str): Pinecone API key (optional if set in env var).
-            environment (str): Pinecone environment (optional if set in env var).
-            index_name (str): Name of the Pinecone index to use/create.
-        """
-        api_key = api_key or os.getenv("PINECONE_API_KEY")
-        environment = environment or os.getenv("PINECONE_ENVIRONMENT", "us-west1-gcp")
-
-        if not api_key:
-            raise ValueError("PINECONE_API_KEY must be set")
-
-        self.pc = Pinecone(api_key=api_key)
-        self.index_name = index_name
-
-        # Check if index exists
-        existing_indexes = [index.name for index in self.pc.list_indexes()]
-        if index_name not in existing_indexes:
-            # Create index with serverless spec
-            self.pc.create_index(
-                name=index_name,
-                dimension=1536,  # Dimension for text-embedding-ada-002 or similar
-                metric='cosine',
-                spec=ServerlessSpec(
-                    cloud='aws',
-                    region='us-west-2'
-                )
-            )
-            logger.info(f"Created new Pinecone index: {index_name}")
-
-        self.index = self.pc.Index(index_name)
-        logger.info(f"Pinecone index initialized: {index_name}")
-
-    def upsert(self, vectors: List[tuple]):
-        """
-        Upsert vectors into Pinecone index.
-
-        Args:
-            vectors (List[tuple]): List of tuples (id:str, embedding:List[float], metadata:dict).
-        """
-        # Batch limit is usually 100 vectors per upsert @ Pinecone, chunk if needed
-        chunk_size = 100
-        for i in range(0, len(vectors), chunk_size):
-            batch = vectors[i:i+chunk_size]
-            self.index.upsert(vectors=batch)
-            logger.debug(f"Upserted batch of {len(batch)} vectors to Pinecone")
-
-    def query(self, embedding: List[float], top_k: int = 5, include_metadata: bool = True) -> List[Dict]:
-        """
-        Query the Pinecone index to find top_k similar vectors.
-
-        Args:
-            embedding (List[float]): Query embedding vector.
-            top_k (int): Number of top results to return.
-            include_metadata (bool): Whether to include metadata in results.
-
-        Returns:
-            List[Dict]: List of matching items with 'id', 'score', and optionally 'metadata'.
-        """
-        response = self.index.query(
-            vector=embedding,
-            top_k=top_k,
-            include_metadata=include_metadata
-        )
-        return response['matches']
+def tokenize(text: str) -> List[str]:
+    return [t for t in _TOKEN.findall(text.lower()) if t not in _STOP]
 
 
-class FAISSClient:
-    """
-    Local FAISS vector database for development and testing.
-    """
-    
-    def __init__(self, index_name: str = "policy-index", dimension: int = 1536):
-        """
-        Initialize FAISS index.
-        
-        Args:
-            index_name (str): Name of the index (used for local file storage).
-            dimension (int): Vector dimension.
-        """
-        self.index_name = index_name
-        self.dimension = dimension
-        self.index_file = f"{index_name}.faiss"
-        self.metadata_file = f"{index_name}_metadata.json"
-        self.id_mapping_file = f"{index_name}_id_mapping.json"
-        
-        # Initialize or load index
-        if os.path.exists(self.index_file):
-            self.index = faiss.read_index(self.index_file)
-            with open(self.metadata_file, 'r') as f:
-                self.metadata = json.load(f)
-            with open(self.id_mapping_file, 'r') as f:
-                self.id_mapping = json.load(f)
-            logger.info(f"Loaded existing FAISS index: {index_name}")
-        else:
-            self.index = faiss.IndexFlatIP(dimension)  # Inner product similarity
-            self.metadata = {}
-            self.id_mapping = {}  # Maps FAISS index -> original vector ID
-            logger.info(f"Created new FAISS index: {index_name}")
-    
-    def upsert(self, vectors: List[tuple]):
-        """
-        Upsert vectors into FAISS index.
-        
-        Args:
-            vectors (List[tuple]): List of tuples (id:str, embedding:List[float], metadata:dict).
-        """
-        embeddings = []
-        start_idx = self.index.ntotal  # Current size of index
-        
-        for i, (vector_id, embedding, metadata) in enumerate(vectors):
-            embeddings.append(embedding)
-            self.metadata[vector_id] = metadata
-            # Map FAISS index to original vector ID
-            self.id_mapping[str(start_idx + i)] = vector_id
-        
-        # Convert to numpy array and normalize for cosine similarity
-        embeddings_np = np.array(embeddings, dtype=np.float32)
-        faiss.normalize_L2(embeddings_np)  # Normalize for cosine similarity
-        
-        # Add to index
-        self.index.add(embeddings_np)
-        
-        # Save index and metadata
-        faiss.write_index(self.index, self.index_file)
-        with open(self.metadata_file, 'w') as f:
-            json.dump(self.metadata, f)
-        with open(self.id_mapping_file, 'w') as f:
-            json.dump(self.id_mapping, f)
-        
-        logger.debug(f"Upserted {len(vectors)} vectors to FAISS index")
-    
-    def query(self, embedding: List[float], top_k: int = 5, include_metadata: bool = True) -> List[Dict]:
-        """
-        Query the FAISS index to find top_k similar vectors.
-        
-        Args:
-            embedding (List[float]): Query embedding vector.
-            top_k (int): Number of top results to return.
-            include_metadata (bool): Whether to include metadata in results.
-        
-        Returns:
-            List[Dict]: List of matching items with 'id', 'score', and optionally 'metadata'.
-        """
-        if self.index.ntotal == 0:
+class BM25:
+    def __init__(self, docs: List[str], k1: float = 1.5, b: float = 0.75):
+        self.k1, self.b = k1, b
+        self.tfs = [Counter(tokenize(d)) for d in docs]
+        self.lens = np.array([sum(tf.values()) for tf in self.tfs], dtype=np.float32)
+        self.avg = float(self.lens.mean()) if len(docs) else 0.0
+        df: Counter = Counter()
+        for tf in self.tfs:
+            df.update(tf.keys())
+        n = len(docs)
+        self.idf = {t: math.log(1 + (n - f + 0.5) / (f + 0.5)) for t, f in df.items()}
+
+    def scores(self, query: str) -> np.ndarray:
+        out = np.zeros(len(self.tfs), dtype=np.float32)
+        terms = set(tokenize(query))
+        if not terms or not self.avg:
+            return out
+        for i, tf in enumerate(self.tfs):
+            denom_base = self.k1 * (1 - self.b + self.b * self.lens[i] / self.avg)
+            s = 0.0
+            for t in terms:
+                f = tf.get(t)
+                if f:
+                    s += self.idf[t] * f * (self.k1 + 1) / (f + denom_base)
+            out[i] = s
+        return out
+
+
+@dataclass
+class Match:
+    chunk: Chunk
+    score: float          # fused score, 0..1
+    dense: float = 0.0    # cosine similarity
+    keyword: float = 0.0  # normalised BM25
+
+
+def _minmax(x: np.ndarray) -> np.ndarray:
+    if x.size == 0:
+        return x
+    lo, hi = float(x.min()), float(x.max())
+    return np.zeros_like(x) if hi - lo < 1e-9 else (x - lo) / (hi - lo)
+
+
+@dataclass
+class DocumentIndex:
+    chunks: List[Chunk]
+    embeddings: Optional[np.ndarray]  # (n, dim) unit vectors, or None for keyword-only mode
+    bm25: BM25 = field(init=False)
+
+    def __post_init__(self):
+        self.bm25 = BM25([c.text for c in self.chunks])
+
+    @property
+    def has_vectors(self) -> bool:
+        return self.embeddings is not None and len(self.embeddings) == len(self.chunks)
+
+    def search(self, question: str, query_vec: Optional[np.ndarray], top_k: int, alpha: float = 0.6) -> List[Match]:
+        if not self.chunks:
             return []
-        
-        # Convert query to numpy and normalize
-        query_np = np.array([embedding], dtype=np.float32)
-        faiss.normalize_L2(query_np)
-        
-        # Search
-        scores, indices = self.index.search(query_np, min(top_k, self.index.ntotal))
-        
-        # Format results
-        matches = []
-        for i, (score, idx) in enumerate(zip(scores[0], indices[0])):
-            if idx == -1:  # No more results
-                break
-            
-            # Map FAISS index back to original vector ID
-            faiss_idx = str(idx)
-            original_id = self.id_mapping.get(faiss_idx, faiss_idx)
-            
-            match = {
-                'id': original_id,
-                'score': float(score)
-            }
-            
-            if include_metadata and original_id in self.metadata:
-                match['metadata'] = self.metadata[original_id]
-            
-            matches.append(match)
-        
-        return matches
-
-
-def create_vector_client(index_name: str = "policy-index", dimension: int = 768) -> Union[PineconeClient, FAISSClient]:
-    """
-    Create a vector database client, preferring Pinecone but falling back to FAISS.
-    
-    Args:
-        index_name (str): Name of the index.
-    
-    Returns:
-        Union[PineconeClient, FAISSClient]: Vector database client.
-    """
-    api_key = os.getenv("PINECONE_API_KEY")
-    
-    if PINECONE_AVAILABLE and api_key:
-        try:
-            return PineconeClient(index_name=index_name)
-        except Exception as e:
-            logger.warning(f"Failed to initialize Pinecone client: {e}")
-    
-    if FAISS_AVAILABLE:
-        return FAISSClient(index_name=index_name, dimension=dimension)
-    
-    raise RuntimeError("No vector database available (neither Pinecone nor FAISS)")
+        keyword = _minmax(self.bm25.scores(question))
+        if self.has_vectors and query_vec is not None:
+            dense = self.embeddings @ query_vec.astype(np.float32)
+            fused = alpha * _minmax(dense) + (1 - alpha) * keyword
+        else:
+            dense = np.zeros(len(self.chunks), dtype=np.float32)
+            fused = keyword
+        order = np.argsort(-fused)[:top_k]
+        return [
+            Match(self.chunks[i], round(float(fused[i]), 4), round(float(dense[i]), 4), round(float(keyword[i]), 4))
+            for i in order
+        ]

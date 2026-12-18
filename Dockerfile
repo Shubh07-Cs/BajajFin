@@ -1,33 +1,25 @@
-# Use Python 3.11 slim image
-FROM python:3.11-slim
+FROM python:3.12-slim
 
-# Set working directory
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
 WORKDIR /app
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y \
-    build-essential \
-    curl \
-    && rm -rf /var/lib/apt/lists/*
+# Dependencies first so code changes don't bust the layer cache.
+COPY requirements.txt .
+RUN pip install -r requirements.txt
 
-# Copy requirements file
-COPY app/requirements.txt .
+COPY app ./app
 
-# Install Python dependencies
-RUN pip install --no-cache-dir -r requirements.txt
-
-# Install faiss-cpu for vector database
-RUN pip install --no-cache-dir faiss-cpu
-
-# Copy application code
-COPY . .
-
-# Create non-root user for security
-RUN useradd -m -u 1001 appuser && chown -R appuser:appuser /app
+RUN useradd -m -u 1001 appuser
 USER appuser
 
-# Expose port (Railway will assign dynamically)
 EXPOSE 8000
 
-# Run the application using bash and environment variable
-CMD ["bash", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD python -c "import os,urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.getenv(\"PORT\",\"8000\")}/health', timeout=4)"
+
+# Railway / Render / Fly inject PORT; default to 8000 locally.
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips='*'"]

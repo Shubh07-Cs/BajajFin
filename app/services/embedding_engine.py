@@ -1,150 +1,104 @@
-import os
-import aiohttp
+"""Text embeddings via Gemini or OpenAI, batched, normalised and cached per text."""
+
 import asyncio
-import openai
+import hashlib
+import logging
+from collections import OrderedDict
 from typing import List, Optional
-from dotenv import load_dotenv
 
-load_dotenv()
+import numpy as np
 
-# API Keys
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
+from app.core.config import settings
+from app.services.http_client import ProviderError, post_json
 
-# Initialize OpenAI client
-openai_client = None
-if OPENAI_API_KEY:
-    from openai import OpenAI
-    openai_client = OpenAI(api_key=OPENAI_API_KEY)
+logger = logging.getLogger(__name__)
 
-# Gemini Embedding API endpoint (corrected)
-GEMINI_EMBED_URL = "https://generativelanguage.googleapis.com/v1beta/models/embedding-001:embedContent"
+GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
+OPENAI_BASE = "https://api.openai.com/v1"
 
-# DeepSeek API endpoint
-DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
+GEMINI_BATCH = 100   # API maximum per batchEmbedContents call
+OPENAI_BATCH = 256
+
+# Small LRU so the same question asked twice is only embedded once.
+_query_cache: "OrderedDict[str, np.ndarray]" = OrderedDict()
+_QUERY_CACHE_MAX = 2000
 
 
-async def get_embedding(text: str, provider: str = "openai") -> List[float]:
-    """
-    Generate embedding for a single text using specified provider.
-    
-    Args:
-        text: Input text to embed
-        provider: "openai", "gemini", or "deepseek"
-    
-    Returns:
-        List of embedding floats
-    """
-    if provider == "openai" and openai_client:
-        response = openai_client.embeddings.create(
-            model="text-embedding-ada-002",
-            input=text
-        )
-        return response.data[0].embedding
-    
-    elif provider == "gemini" and GEMINI_API_KEY:
-        return await _get_gemini_embedding(text)
-    
-    elif provider == "deepseek" and DEEPSEEK_API_KEY:
-        return await _get_deepseek_embedding(text)
-    
-    else:
-        raise ValueError(f"Provider '{provider}' not available or API key missing")
+def _normalise(matrix: np.ndarray) -> np.ndarray:
+    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+    norms[norms == 0] = 1.0
+    return (matrix / norms).astype(np.float32)
 
 
-async def get_embeddings_batch(texts: List[str], provider: str = "openai") -> List[List[float]]:
-    """
-    Generate embeddings for multiple texts in batch.
-    """
-    if provider == "openai" and openai_client:
-        # OpenAI supports batch processing
-        response = openai_client.embeddings.create(
-            model="text-embedding-ada-002",
-            input=texts
-        )
-        return [item.embedding for item in response.data]
-    
-    else:
-        # For other providers, process one by one
-        tasks = [get_embedding(text, provider) for text in texts]
-        return await asyncio.gather(*tasks)
-
-
-async def _get_gemini_embedding(text: str) -> List[float]:
-    """Get embedding from Gemini API"""
-    async with aiohttp.ClientSession() as session:
-        url = f"{GEMINI_EMBED_URL}?key={GEMINI_API_KEY}"
-        payload = {
-            "model": "models/embedding-001",
-            "content": {
-                "parts": [{
-                    "text": text
-                }]
+async def _gemini_batch(texts: List[str], task_type: str) -> List[List[float]]:
+    if not settings.GEMINI_API_KEY:
+        raise ProviderError("no API key set (add GEMINI_API_KEY to .env)", "gemini", fatal=True)
+    model = settings.GEMINI_EMBED_MODEL
+    payload = {
+        "requests": [
+            {
+                "model": f"models/{model}",
+                "content": {"parts": [{"text": t[:8000]}]},
+                "taskType": task_type,
+                "outputDimensionality": settings.EMBEDDING_DIMENSION,
             }
-        }
-        
-        async with session.post(url, json=payload) as resp:
-            if resp.status != 200:
-                error_text = await resp.text()
-                raise Exception(f"Gemini Embedding API error {resp.status}: {error_text}")
-            
-            data = await resp.json()
-            return data['embedding']['values']
+            for t in texts
+        ]
+    }
+    data = await post_json(
+        f"{GEMINI_BASE}/models/{model}:batchEmbedContents",
+        payload,
+        headers={"x-goog-api-key": settings.GEMINI_API_KEY},
+        provider="gemini",
+        model=model,
+    )
+    return [item["values"] for item in data["embeddings"]]
 
 
-async def _get_deepseek_embedding(text: str) -> List[float]:
-    """Get embedding from DeepSeek API"""
-    async with aiohttp.ClientSession() as session:
-        headers = {
-            "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
-            "Content-Type": "application/json"
-        }
-        payload = {
-            "model": "text-embedding-ada-002",  # DeepSeek compatible model
-            "input": text
-        }
-        
-        async with session.post(f"{DEEPSEEK_BASE_URL}/embeddings", 
-                               json=payload, headers=headers) as resp:
-            if resp.status != 200:
-                error_text = await resp.text()
-                raise Exception(f"DeepSeek API error {resp.status}: {error_text}")
-            
-            data = await resp.json()
-            return data['data'][0]['embedding']
+async def _openai_batch(texts: List[str], task_type: str) -> List[List[float]]:
+    if not settings.OPENAI_API_KEY:
+        raise ProviderError("no API key set (add OPENAI_API_KEY to .env)", "openai", fatal=True)
+    payload = {"model": settings.OPENAI_EMBED_MODEL, "input": [t[:8000] for t in texts]}
+    if settings.OPENAI_EMBED_MODEL.startswith("text-embedding-3"):
+        payload["dimensions"] = settings.EMBEDDING_DIMENSION
+    data = await post_json(
+        f"{OPENAI_BASE}/embeddings",
+        payload,
+        headers={"Authorization": f"Bearer {settings.OPENAI_API_KEY}"},
+        provider="openai",
+        model=settings.OPENAI_EMBED_MODEL,
+    )
+    return [item["embedding"] for item in sorted(data["data"], key=lambda d: d["index"])]
 
 
-# Text generation functions (keeping your existing Gemini chat functionality)
-async def generate_gemini_response(prompt: str, max_tokens: int = 512, temperature: float = 0.7) -> str:
-    """Generate text response using Gemini"""
-    gemini_chat_url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent"
-    
-    async with aiohttp.ClientSession() as session:
-        url = f"{gemini_chat_url}?key={GEMINI_API_KEY}"
-        payload = {
-            "contents": [{
-                "parts": [{
-                    "text": prompt
-                }]
-            }],
-            "generationConfig": {
-                "temperature": temperature,
-                "maxOutputTokens": max_tokens,
-                "candidateCount": 1
-            }
-        }
-        
-        async with session.post(url, json=payload) as resp:
-            if resp.status != 200:
-                error_text = await resp.text()
-                raise Exception(f"Gemini API error {resp.status}: {error_text}")
-            
-            data = await resp.json()
-            return data['candidates'][0]['content']['parts'][0]['text']
+async def embed_texts(
+    texts: List[str], task_type: str = "RETRIEVAL_DOCUMENT", provider: Optional[str] = None
+) -> np.ndarray:
+    """Embed many texts concurrently in API-sized batches. Returns an (n, dim) unit-norm matrix."""
+    if not texts:
+        return np.zeros((0, settings.EMBEDDING_DIMENSION), dtype=np.float32)
+    provider = (provider or settings.DEFAULT_EMBEDDING_PROVIDER).lower()
+    if provider == "gemini":
+        fn, batch = _gemini_batch, GEMINI_BATCH
+    elif provider == "openai":
+        fn, batch = _openai_batch, OPENAI_BATCH
+    else:
+        raise ProviderError(f"Embedding provider '{provider}' is not supported (use gemini or openai)")
+
+    batches = [texts[i:i + batch] for i in range(0, len(texts), batch)]
+    results = await asyncio.gather(*(fn(b, task_type) for b in batches))
+    vectors = [v for part in results for v in part]
+    return _normalise(np.asarray(vectors, dtype=np.float32))
 
 
-async def generate_gemini_responses(prompts: List[str], max_tokens: int = 512, temperature: float = 0.7) -> List[str]:
-    """Generate multiple text responses using Gemini"""
-    tasks = [generate_gemini_response(p, max_tokens=max_tokens, temperature=temperature) for p in prompts]
-    return await asyncio.gather(*tasks)
+async def embed_queries(questions: List[str], provider: Optional[str] = None) -> np.ndarray:
+    """Embed questions with the query task type, reusing cached vectors where possible."""
+    keys = [hashlib.sha1(f"{provider}|{q}".encode()).hexdigest() for q in questions]
+    missing = [(i, q) for i, (k, q) in enumerate(zip(keys, questions)) if k not in _query_cache]
+    if missing:
+        fresh = await embed_texts([q for _, q in missing], "RETRIEVAL_QUERY", provider)
+        for (i, _), vec in zip(missing, fresh):
+            _query_cache[keys[i]] = vec
+            if len(_query_cache) > _QUERY_CACHE_MAX:
+                _query_cache.popitem(last=False)
+    return np.stack([_query_cache[k] for k in keys])

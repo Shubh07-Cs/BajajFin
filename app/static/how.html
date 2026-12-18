@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How PolicyLens works</title>
+<meta name="description" content="Ask questions about an insurance policy, contract or email and get answers that cite the exact clause and page.">
+<script>try{const t=localStorage.getItem("pl-theme");if(t)document.documentElement.dataset.theme=JSON.parse(t)}catch(e){}</script>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Instrument+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="wrap topbar-inner">
+    <a class="brand" href="/" aria-label="PolicyLens home">
+      <svg width="24" height="24" viewBox="0 0 32 32" aria-hidden="true"><rect x="5" y="3" width="20" height="26" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><rect x="9" y="13" width="12" height="4" fill="var(--mark)"/><path d="M9 9h12M9 21h8" stroke="currentColor" stroke-width="2"/></svg>
+      <span>PolicyLens</span>
+    </a>
+    <nav aria-label="Main">
+      <a href="/">Ask</a>
+      <a href="/how-it-works">How it works</a>
+      <a href="/developers">API</a>
+    </nav>
+    <span class="status" id="status" role="status"><span class="status-dot" id="statusDot"></span><span id="statusText">Checking server</span></span>
+  </div>
+</header>
+<main>
+  <section class="hero wrap">
+    <div class="hero-copy">
+      <h1>Find the clause that answers your question.</h1>
+      <p class="lede">PolicyLens reads the whole document and answers in plain language. Every answer shows the exact clause and page it came from, so you can check it before you rely on it.</p>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="/?sample=1">Try the sample policy</a>
+        <a class="btn btn-quiet" href="/">Ask about your own document</a>
+      </div>
+    </div>
+    <figure class="sheet-demo" aria-label="Example: a question answered from a highlighted policy clause">
+      <div class="sheet">
+        <div class="sheet-head"><span>Section 2: Premium payment</span><span>Page 1</span></div>
+        <p class="doc">2.1 The premium shall be paid in full on or before the due date stated in the Schedule.</p>
+        <p class="doc"><mark>2.2 A grace period of thirty days is allowed for payment of the renewal premium.</mark> The Policy continues without a break in continuity benefits during the grace period.</p>
+        <p class="doc">2.3 For instalment premiums, a grace period of fifteen days applies to each instalment after the first.</p>
+        <p class="doc fade">2.4 The Policy is renewable for life, except on grounds of fraud…</p>
+      </div>
+      <figcaption class="note">
+        <span class="note-q">Is there a grace period for paying the premium?</span>
+        <span class="note-a">Yes. You have thirty days after the due date to pay the renewal premium.</span>
+        <span class="note-src">Cited: clause 2.2, page 1 of the sample policy</span>
+      </figcaption>
+    </figure>
+  </section>
+
+  <section class="how" aria-labelledby="howTitle">
+    <div class="wrap">
+      <h2 id="howTitle">Three steps</h2>
+      <ol class="steps">
+        <li><h3>Add a document</h3><p>Upload a PDF, Word file, email or text file, or paste a direct link. Scanned pages must be text-based (OCR'd) first.</p></li>
+        <li><h3>Ask in your own words</h3><p>Ask up to 50 questions at once. Each one is matched by meaning and by exact wording, so terms like "PED" or "sum insured" aren't missed.</p></li>
+        <li><h3>Check the source</h3><p>Each answer lists the clauses it used, with page numbers and the answering sentence highlighted.</p></li>
+      </ol>
+    </div>
+  </section>
+
+  <section class="faq wrap" aria-labelledby="faqTitle">
+    <h2 id="faqTitle">Questions people ask</h2>
+    <dl>
+      <dt>What if the document doesn't answer my question?</dt>
+      <dd>PolicyLens says so instead of guessing, and marks the answer as low confidence.</dd>
+      <dt>Which files work?</dt>
+      <dd>PDF (including tables), Word (.docx), email (.eml) and plain text, up to 25 MB. Images and scanned PDFs without a text layer can't be read.</dd>
+      <dt>Is my document stored?</dt>
+      <dd>It's kept in the server's memory for a while so repeat questions are fast, and is never written to disk. Restarting the server clears it.</dd>
+      <dt>Which AI does it use?</dt>
+      <dd>Google Gemini by default, with OpenAI or DeepSeek as optional backups. If one model is busy, it automatically tries the next.</dd>
+    </dl>
+  </section>
+</main>
+<footer class="footer">
+  <div class="wrap footer-inner">
+    <span>PolicyLens <span id="ver"></span></span>
+    <span class="muted">Answers are generated by AI from the document you provide. Confirm important terms with the source.</span>
+    <nav aria-label="Footer"><a href="/how-it-works">How it works</a><a href="/developers">API</a><a href="https://github.com/Shubh07-Cs/BajajFin">GitHub</a></nav>
+  </div>
+</footer>
+<script src="/static/site.js"></script>
+</body>
+</html>

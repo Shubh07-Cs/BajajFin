@@ -1,78 +1,173 @@
-# app/services/query_service.py
+"""Orchestrates the pipeline: document -> chunks -> index (cached) -> answers."""
 
-from typing import List
+import asyncio
+import hashlib
+import logging
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+from app.core.config import settings
 from app.models.schemas import Answer, Clause
+from app.services.chunker import chunk_sections
+from app.services.document_parser import DocumentError, Section, detect_type, extract_sections, parse_bytes
+from app.services.embedding_engine import embed_queries, embed_texts
+from app.services.http_client import ProviderError, get_client
+from app.services.llm_service import answer_question
+from app.services.vector_search import DocumentIndex
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class IndexedDocument:
+    key: str
+    source: str
+    index: DocumentIndex
+    pages: int
+    built_at: float
+    build_ms: int
+    keyword_only: bool
+    embed_error: Optional[str] = None
 
 
 class QueryService:
-    """
-    Core service to process documents and queries for LLM retrieval system
-    """
+    """Holds an LRU cache of indexed documents and answers questions against them."""
 
-    def __init__(self):
-        # Initialize vector DB clients, embedding models, etc. here
-        pass
+    def __init__(self, cache_size: int = settings.DOCUMENT_CACHE_SIZE):
+        self.cache_size = cache_size
+        self._cache: "OrderedDict[str, IndexedDocument]" = OrderedDict()
+        self._locks: Dict[str, asyncio.Lock] = {}
 
-    async def process_queries(self, document_url: str, questions: List[str]) -> List[Answer]:
-        """
-        Main method to process a remote document and answer queries
+    # ------------------------------------------------------------------ cache
 
-        Args:
-            document_url: URL to PDF/DOCX/Email document
-            questions: List of natural language queries
+    @staticmethod
+    def key_for(data: str | bytes) -> str:
+        return hashlib.sha256(data.encode() if isinstance(data, str) else data).hexdigest()[:32]
 
-        Returns:
-            List of structured answers with clause reference and rationale
-        """
-        # 1. Download and extract document text with streaming if possible
-        document_text = await self._extract_document_text(document_url)
+    def cached(self) -> List[IndexedDocument]:
+        return list(self._cache.values())
 
-        # 2. Chunk document text efficiently (size + overlap optimized)
-        chunks = self._chunk_text(document_text)
+    def clear_cache(self) -> int:
+        n = len(self._cache)
+        self._cache.clear()
+        return n
 
-        # 3. Generate embeddings for chunks asynchronously if possible
-        chunk_embeddings = await self._embed_chunks(chunks)
+    def _remember(self, doc: IndexedDocument) -> None:
+        self._cache[doc.key] = doc
+        self._cache.move_to_end(doc.key)
+        while len(self._cache) > self.cache_size:
+            evicted, _ = self._cache.popitem(last=False)
+            self._locks.pop(evicted, None)
 
-        # 4. Build or update vector index (cache if possible)
-        self._index_chunks(chunks, chunk_embeddings)
+    # ------------------------------------------------------------------ indexing
 
-        # 5. Process each question: embed, query vector DB, retrieve clauses
-        answers = []
-        for question in questions:
-            answer = await self._answer_question(question)
-            answers.append(answer)
-        return answers
+    async def _build(self, key: str, source: str, sections: List[Section]) -> IndexedDocument:
+        started = time.perf_counter()
+        chunks = chunk_sections(sections, settings.CHUNK_SIZE, settings.CHUNK_OVERLAP)
+        if not chunks:
+            raise DocumentError("The document contains no usable text.", 422)
 
-    async def _extract_document_text(self, url: str) -> str:
-        # Efficient extraction stub - implement download with streaming, parsing per format
-        return "dummy extracted text"
+        embeddings, keyword_only, embed_error = None, False, None
+        try:
+            embeddings = await embed_texts([c.text for c in chunks])
+        except ProviderError as exc:
+            # Keep working with keyword search rather than failing the whole request.
+            logger.error("Embedding failed, falling back to keyword-only search: %s", exc)
+            keyword_only, embed_error = True, str(exc)
 
-    def _chunk_text(self, text: str) -> List[str]:
-        # Efficient chunking, optimized for context length (e.g. 300 words per chunk + 50 overlap)
-        words = text.split()
-        chunk_size = 300
-        overlap = 50
-        chunks = []
-        start = 0
-        while start < len(words):
-            end = min(start + chunk_size, len(words))
-            chunks.append(" ".join(words[start:end]))
-            start += chunk_size - overlap
-        return chunks
-
-    async def _embed_chunks(self, chunks: List[str]) -> List[List[float]]:
-        # Call embedding provider asynchronously for batch efficiency
-        return [[0.0]*768 for _ in chunks]  # Stub vector
-
-    def _index_chunks(self, chunks: List[str], embeddings: List[List[float]]):
-        # Upsert into FAISS/Pinecone - keep cache or persistence
-        pass
-
-    async def _answer_question(self, question: str) -> Answer:
-        # Embed query, retrieve relevant chunks, generate answer + rationale from LLM
-        # Return Answer with relevant clauses and rationale
-        return Answer(
-            answer=f"Stubbed answer for: {question}",
-            clauses=[],
-            decision_rationale="Rationale not implemented yet."
+        doc = IndexedDocument(
+            key=key,
+            source=source,
+            index=DocumentIndex(chunks, embeddings),
+            pages=max(s.page for s in sections),
+            built_at=time.time(),
+            build_ms=int((time.perf_counter() - started) * 1000),
+            keyword_only=keyword_only,
+            embed_error=embed_error,
         )
+        logger.info("Indexed %s: %d chunks, %d pages in %d ms%s", source, len(chunks), doc.pages,
+                    doc.build_ms, " (keyword-only)" if keyword_only else "")
+        self._remember(doc)
+        return doc
+
+    def get(self, doc_id: str) -> Optional[IndexedDocument]:
+        doc = self._cache.get(doc_id)
+        if doc is not None:
+            self._cache.move_to_end(doc_id)
+        return doc
+
+    def _usable(self, key: str) -> bool:
+        """A cached index is reused, unless it was built without semantic search more than
+        two minutes ago (the embedding service may be back by now)."""
+        doc = self._cache.get(key)
+        return doc is not None and not (doc.keyword_only and time.time() - doc.built_at > 120)
+
+    async def _get_or_build(self, key: str, source: str, loader) -> Tuple[IndexedDocument, bool]:
+        if self._usable(key):
+            self._cache.move_to_end(key)
+            return self._cache[key], True
+        lock = self._locks.setdefault(key, asyncio.Lock())
+        async with lock:  # two requests for the same new document only index it once
+            if self._usable(key):
+                return self._cache[key], True
+            sections = await loader()
+            return await self._build(key, source, sections), False
+
+    async def index_url(self, url: str) -> Tuple[IndexedDocument, bool]:
+        return await self._get_or_build(
+            self.key_for(url), url, lambda: extract_sections(url, get_client())
+        )
+
+    async def index_bytes(self, content: bytes, filename: str, content_type: Optional[str] = None) -> Tuple[IndexedDocument, bool]:
+        async def load():
+            return await parse_bytes(content, detect_type(content, filename, content_type))
+        return await self._get_or_build(self.key_for(content), filename, load)
+
+    # ------------------------------------------------------------------ answering
+
+    async def answer(self, doc: IndexedDocument, questions: List[str]) -> Tuple[List[Answer], List[str]]:
+        """Returns (answers, warnings). Warnings explain any degraded behaviour to the user."""
+        warnings: List[str] = []
+        query_vecs = None
+        if doc.index.has_vectors:
+            try:
+                query_vecs = await embed_queries(questions)
+            except ProviderError as exc:
+                logger.error("Query embedding failed, using keyword search only: %s", exc)
+                warnings.append(f"Meaning-based search was unavailable, so keyword search was used. {exc}")
+        elif doc.embed_error:
+            warnings.append(f"Meaning-based search was unavailable, so keyword search was used. {doc.embed_error}")
+
+        top_k = max(settings.TOP_K_RESULTS, settings.CONTEXT_CHUNKS)
+
+        async def one(i: int, question: str) -> Answer:
+            qvec = query_vecs[i] if query_vecs is not None else None
+            matches = doc.index.search(question, qvec, top_k, settings.HYBRID_ALPHA)
+            generated = await answer_question(question, matches[: settings.CONTEXT_CHUNKS])
+
+            cited, uncited = [], []
+            for n, m in enumerate(matches[: settings.TOP_K_RESULTS], start=1):
+                reason = generated.reasons.get(n)
+                clause = Clause(
+                    text=m.chunk.text,
+                    page=m.chunk.page,
+                    score=m.score,
+                    cited=bool(reason),
+                    explanation=reason or f"Retrieved by hybrid search (semantic {m.dense:.2f}, keyword {m.keyword:.2f}).",
+                )
+                (cited if reason else uncited).append(clause)
+
+            rationale = generated.rationale
+            if query_vecs is None:
+                rationale += " (Semantic search was unavailable; keyword search was used.)"
+            return Answer(
+                answer=generated.answer,
+                clauses=cited + uncited,
+                decision_rationale=rationale,
+                confidence=generated.confidence,
+            )
+
+        answers = list(await asyncio.gather(*(one(i, q) for i, q in enumerate(questions))))
+        return answers, warnings
